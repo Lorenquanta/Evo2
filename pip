@@ -1,0 +1,477 @@
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+import json
+from typing import Any, Dict, Optional, List
+
+ROOT = Path(__file__).resolve().parents[1]
+AUDIT_CANDIDATES = [
+    ROOT / "runtime" / "input" / "mt5_symbol_audit_report.json",
+    ROOT / "mt5_symbol_audit_report.json",
+    ROOT / "runtime" / "output" / "mt5_symbol_audit_report.json",
+]
+
+LOGICAL_TO_TARGET = {
+    "EURUSD": "EURUSD",
+    "MNQ": "MNQH26",
+    "MES": "MESH26",
+}
+
+@lru_cache(maxsize=1)
+def load_audit() -> Dict[str, Any]:
+    for p in AUDIT_CANDIDATES:
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                continue
+    return {}
+
+@lru_cache(maxsize=1)
+def _rows() -> List[Dict[str, Any]]:
+    data = load_audit()
+    rows = data.get("symbols", []) if isinstance(data, dict) else []
+    return [r for r in rows if isinstance(r, dict)]
+
+@lru_cache(maxsize=1)
+def resolved_targets() -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for row in _rows():
+        if str(row.get("classification", "")).lower() != "resolved_active":
+            continue
+        target = str(row.get("target_symbol") or "").upper()
+        info = row.get("symbol_info") if isinstance(row.get("symbol_info"), dict) else {}
+        name = str(info.get("name") or target).upper()
+        if target and name:
+            out[target] = name
+    return out
+
+@lru_cache(maxsize=1)
+def alias_candidates() -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    for row in _rows():
+        target = str(row.get("target_symbol") or "").upper()
+        vals: List[str] = []
+        for candidate in row.get("possible_alias_matches", []) if isinstance(row.get("possible_alias_matches"), list) else []:
+            c = str(candidate or "").upper()
+            if c and c not in vals:
+                vals.append(c)
+        if target:
+            out[target] = vals
+    return out
+
+
+def exact_override(logical_symbol: str) -> Optional[str]:
+    key = str(logical_symbol or "").upper()
+    target = LOGICAL_TO_TARGET.get(key)
+    if not target:
+        return None
+    return resolved_targets().get(target)
+
+
+def target_and_aliases(logical_symbol: str) -> List[str]:
+    key = str(logical_symbol or "").upper()
+    target = LOGICAL_TO_TARGET.get(key, key)
+    vals: List[str] = []
+    resolved = resolved_targets().get(target)
+    if resolved:
+        vals.append(resolved)
+    for cand in alias_candidates().get(target, []):
+        if cand not in vals:
+            vals.append(cand)
+    if target not in vals:
+        vals.append(target)
+    return vals
+
+# evo2_futures_g1/broker_registry.py
+from dataclasses import dataclass
+from enum import Enum
+from typing import Dict, List, Optional, Set
+import logging
+
+from .rollover import RolloverManager
+from .futures_contract import ContractManager
+
+logger = logging.getLogger(__name__)
+
+
+class AssetClass(Enum):
+    INDEX = "index"
+    COMMODITY = "commodity"
+    FOREX = "forex"
+    BOND = "bond"
+
+
+class ContractSize(Enum):
+    MICRO = "micro"
+    MINI = "mini"
+    STANDARD = "standard"
+
+
+@dataclass(frozen=True)
+class BrokerAsset:
+    mt5_symbol: str
+    family: str
+    asset_class: AssetClass
+    contract_size: ContractSize
+    point_value: float
+    currency: str
+    tick_size: float
+    tick_value: float
+    is_tradable: bool = True
+    min_capital_recommended: float = 1000.0
+
+
+class BrokerRegistry:
+    def __init__(self, mt5_adapter=None, config_path: Optional[str] = None):
+        self.mt5 = mt5_adapter
+        self._assets: Dict[str, BrokerAsset] = {}
+        self._by_family: Dict[str, List[BrokerAsset]] = {}
+        self._by_class: Dict[AssetClass, List[BrokerAsset]] = {}
+        self._root_mapping: Dict[str, List[str]] = {}
+        self.contract_manager = ContractManager()
+        self.rollover = None
+        if mt5_adapter and config_path:
+            self.rollover = RolloverManager(self, mt5_adapter, config_path)
+        self._load_assets()
+        self._build_root_mapping()
+    
+    def _load_assets(self):
+        indices = [
+            BrokerAsset("NQ", "NASDAQ", AssetClass.INDEX, ContractSize.STANDARD, 20.0, "USD", 0.25, 5.0),
+            BrokerAsset("MNQ", "NASDAQ", AssetClass.INDEX, ContractSize.MICRO, 2.0, "USD", 0.25, 0.5),
+            BrokerAsset("ES", "SP500", AssetClass.INDEX, ContractSize.STANDARD, 50.0, "USD", 0.25, 12.5),
+            BrokerAsset("MES", "SP500", AssetClass.INDEX, ContractSize.MICRO, 5.0, "USD", 0.25, 1.25),
+            BrokerAsset("FDAX", "DAX", AssetClass.INDEX, ContractSize.STANDARD, 25.0, "EUR", 0.5, 12.5),
+            BrokerAsset("FDXM", "DAX", AssetClass.INDEX, ContractSize.MINI, 5.0, "EUR", 0.5, 2.5),
+            BrokerAsset("FDXS", "DAX", AssetClass.INDEX, ContractSize.MICRO, 1.0, "EUR", 0.5, 0.5),
+        ]
+        commodities = [
+            BrokerAsset("GC", "GOLD", AssetClass.COMMODITY, ContractSize.STANDARD, 100.0, "USD", 0.1, 10.0, min_capital_recommended=5000.0),
+            BrokerAsset("MGC", "GOLD", AssetClass.COMMODITY, ContractSize.MICRO, 10.0, "USD", 0.1, 1.0, min_capital_recommended=1000.0),
+            BrokerAsset("CL", "OIL_WTI", AssetClass.COMMODITY, ContractSize.STANDARD, 1000.0, "USD", 0.01, 10.0, min_capital_recommended=5000.0),
+            BrokerAsset("QM", "OIL_WTI", AssetClass.COMMODITY, ContractSize.MINI, 500.0, "USD", 0.025, 12.5, min_capital_recommended=2500.0),
+            BrokerAsset("MCL", "OIL_WTI", AssetClass.COMMODITY, ContractSize.MICRO, 100.0, "USD", 0.01, 1.0, min_capital_recommended=1000.0),
+            BrokerAsset("NG", "NATGAS", AssetClass.COMMODITY, ContractSize.STANDARD, 10000.0, "USD", 0.001, 10.0, min_capital_recommended=4000.0),
+            BrokerAsset("QG", "NATGAS", AssetClass.COMMODITY, ContractSize.MINI, 2500.0, "USD", 0.001, 2.5, min_capital_recommended=1500.0),
+            BrokerAsset("SI", "SILVER", AssetClass.COMMODITY, ContractSize.STANDARD, 5000.0, "USD", 0.005, 25.0, min_capital_recommended=5000.0),
+            BrokerAsset("SIL", "SILVER", AssetClass.COMMODITY, ContractSize.MICRO, 1000.0, "USD", 0.005, 5.0, min_capital_recommended=1200.0),
+            BrokerAsset("HG", "COPPER", AssetClass.COMMODITY, ContractSize.STANDARD, 25000.0, "USD", 0.0005, 12.5, min_capital_recommended=4000.0),
+            BrokerAsset("MHG", "COPPER", AssetClass.COMMODITY, ContractSize.MICRO, 2500.0, "USD", 0.0005, 1.25, min_capital_recommended=1200.0),
+        ]
+        forex = [
+            BrokerAsset("6E", "EUR", AssetClass.FOREX, ContractSize.STANDARD, 125000.0, "EUR", 0.0001, 12.5, min_capital_recommended=2000.0),
+            BrokerAsset("6B", "GBP", AssetClass.FOREX, ContractSize.STANDARD, 62500.0, "GBP", 0.0001, 6.25, min_capital_recommended=2000.0),
+            BrokerAsset("6J", "JPY", AssetClass.FOREX, ContractSize.STANDARD, 12500000.0, "JPY", 0.000001, 12.5, min_capital_recommended=2000.0),
+            BrokerAsset("6S", "CHF", AssetClass.FOREX, ContractSize.STANDARD, 125000.0, "CHF", 0.0001, 12.5, min_capital_recommended=2000.0),
+            BrokerAsset("6C", "CAD", AssetClass.FOREX, ContractSize.STANDARD, 100000.0, "CAD", 0.0001, 10.0, min_capital_recommended=2000.0),
+            BrokerAsset("6N", "NZD", AssetClass.FOREX, ContractSize.STANDARD, 100000.0, "NZD", 0.0001, 10.0, min_capital_recommended=2000.0),
+            BrokerAsset("6A", "AUD", AssetClass.FOREX, ContractSize.STANDARD, 100000.0, "AUD", 0.0001, 10.0, min_capital_recommended=2000.0),
+        ]
+        bonds = [
+            BrokerAsset("FGBL", "BUND", AssetClass.BOND, ContractSize.STANDARD, 100000.0, "EUR", 0.01, 10.0, min_capital_recommended=3000.0),
+        ]
+        for asset in indices + commodities + forex + bonds:
+            self._assets[asset.mt5_symbol] = asset
+            self._by_family.setdefault(asset.family, []).append(asset)
+            self._by_class.setdefault(asset.asset_class, []).append(asset)
+    
+    def _build_root_mapping(self):
+        for symbol, asset in self._assets.items():
+            root = self.contract_manager.get_root(symbol) or symbol
+            self._root_mapping.setdefault(root, []).append(symbol)
+            self.contract_manager.register_contract(symbol, root)
+    
+    def get_asset(self, mt5_symbol: str) -> Optional[BrokerAsset]:
+        return self._assets.get(mt5_symbol)
+    
+    def get_family(self, family: str) -> List[BrokerAsset]:
+        return self._by_family.get(family, [])
+    
+    def get_family_contracts(self, root_symbol: str) -> List[str]:
+        return self._root_mapping.get(root_symbol, [])
+    
+    def get_all_active_contracts(self) -> Set[str]:
+        if not self.rollover:
+            return set(self._assets.keys())
+        active = set()
+        for family in self._by_family.keys():
+            for asset in self.get_family(family):
+                root = self.contract_manager.get_root(asset.mt5_symbol)
+                if root and self.rollover.get_active_contract(root) == asset.mt5_symbol:
+                    active.add(asset.mt5_symbol)
+        return active
+
+
+_registry: Optional[BrokerRegistry] = None
+
+def get_registry(mt5_adapter=None, config_path: Optional[str] = None) -> BrokerRegistry:
+    global _registry
+    if _registry is None:
+        _registry = BrokerRegistry(mt5_adapter, config_path)
+    return _registry
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Optional
+
+import yaml
+
+from .broker_registry import AssetClass
+
+REQUIRED_ROOT = "g1_evo2_futures"
+ALLOWED_PROFILES = ("PRODUZIONE", "LOW_MARKET", "AGGRESSIVA", "DEBUG")
+
+
+@dataclass
+class ClassThresholds:
+    max_spread_pct: float
+    min_tick_velocity: float
+    atr_period: int
+    max_atr_pct: float
+    min_capital_multiplier: float
+
+
+class ThresholdManager:
+    """Legacy-compatible helper retained for older broker-registry probes."""
+
+    def __init__(self, config_path: Optional[Path] = None):
+        self._thresholds: Dict[AssetClass, ClassThresholds] = {}
+        if config_path and Path(config_path).exists():
+            self._load_from_yaml(Path(config_path))
+        else:
+            self._load_defaults()
+
+    def _load_defaults(self):
+        self._thresholds = {
+            AssetClass.INDEX: ClassThresholds(0.02, 10, 14, 1.5, 1.0),
+            AssetClass.COMMODITY: ClassThresholds(0.05, 5, 14, 2.0, 1.5),
+            AssetClass.FOREX: ClassThresholds(0.01, 20, 14, 0.8, 1.0),
+            AssetClass.BOND: ClassThresholds(0.03, 8, 14, 1.0, 1.2),
+        }
+
+    def _load_from_yaml(self, config_path: Path):
+        data = load_config(config_path)
+        profile = data["profiles"][data["active_profile"]]
+        # Map profile-style spread/ATR constraints into the legacy class thresholds.
+        spread_ticks = float(((profile.get("spread_filter") or {}).get("max_spread_ticks", 3.0)) or 3.0)
+        atr_period = int((((profile.get("volatility_filter") or {}).get("atr_period", 14)) or 14))
+        hard_block = float((((profile.get("volatility_filter") or {}).get("spike_ratio", {}) or {}).get("hard_block", 2.6)) or 2.6)
+        defaults = {
+            AssetClass.INDEX: ClassThresholds(spread_ticks, 10, atr_period, hard_block, 1.0),
+            AssetClass.COMMODITY: ClassThresholds(spread_ticks * 1.2, 5, atr_period, hard_block, 1.5),
+            AssetClass.FOREX: ClassThresholds(spread_ticks * 1.4, 8, atr_period, hard_block, 1.0),
+            AssetClass.BOND: ClassThresholds(spread_ticks * 1.3, 5, atr_period, hard_block, 1.2),
+        }
+        self._thresholds = defaults
+
+    def get_thresholds(self, asset_class: AssetClass) -> ClassThresholds:
+        return self._thresholds.get(asset_class, self._thresholds[AssetClass.INDEX])
+
+    def get_rejection_reason(self, asset_class: AssetClass, metrics: Dict) -> Optional[str]:
+        th = self.get_thresholds(asset_class)
+        if metrics.get("spread_pct", 0) > th.max_spread_pct:
+            return f"Spread troppo alto: {metrics['spread_pct']:.3f} > {th.max_spread_pct}"
+        if metrics.get("tick_velocity", 0) < th.min_tick_velocity:
+            return f"Tick velocity insufficiente: {metrics['tick_velocity']} < {th.min_tick_velocity}"
+        if metrics.get("atr_pct", 0) > th.max_atr_pct:
+            return f"ATR troppo alto: {metrics['atr_pct']:.2f} > {th.max_atr_pct}"
+        return None
+
+
+def load_config(path: str | Path) -> dict:
+    p = Path(path)
+    cfg_all = yaml.safe_load(p.read_text(encoding="utf-8"))
+    if not isinstance(cfg_all, dict) or REQUIRED_ROOT not in cfg_all:
+        raise ValueError(f"Invalid YAML: missing '{REQUIRED_ROOT}' root key.")
+    cfg = cfg_all[REQUIRED_ROOT]
+    _validate_profiles(cfg)
+    return cfg
+
+
+def _validate_profiles(cfg: dict) -> None:
+    if not isinstance(cfg, dict):
+        raise ValueError("G1 config must be a mapping/dict.")
+    if "active_profile" not in cfg:
+        raise ValueError("G1 config missing active_profile")
+    if "profiles" not in cfg or not isinstance(cfg["profiles"], dict):
+        raise ValueError("G1 config missing profiles dict")
+
+    active = str(cfg["active_profile"])
+    profiles = cfg["profiles"]
+    if active not in ALLOWED_PROFILES:
+        raise ValueError(f"G1 active_profile '{active}' is not allowed. Allowed: {', '.join(ALLOWED_PROFILES)}")
+    if active not in profiles:
+        raise ValueError(f"G1 config active_profile '{active}' not found in profiles")
+
+    for name in profiles.keys():
+        if name not in ALLOWED_PROFILES:
+            raise ValueError(f"G1 config has unsupported profile '{name}'. Allowed: {', '.join(ALLOWED_PROFILES)}")
+    for req in ALLOWED_PROFILES:
+        if req not in profiles:
+            raise ValueError(f"G1 config missing required profiles.{req}")
+
+    for name, p in profiles.items():
+        if not isinstance(p, dict):
+            raise ValueError(f"G1 profiles.{name} must be a dict")
+        for key in ("structural_score", "spread_filter", "volatility_filter", "tick_stability_filter", "macro_event_filter", "capital_suitability_filter", "session_control"):
+            if key not in p or not isinstance(p[key], dict):
+                raise ValueError(f"G1 profiles.{name} missing {key} dict")
+        if "tradable_min_score" not in p["structural_score"]:
+            raise ValueError(f"G1 profiles.{name}.structural_score missing tradable_min_score")
+        if "max_spread_ticks" not in p["spread_filter"]:
+            raise ValueError(f"G1 profiles.{name}.spread_filter missing max_spread_ticks")
+        spike = p["volatility_filter"].get("spike_ratio", {})
+        if not isinstance(spike, dict) or "hard_block" not in spike:
+            raise ValueError(f"G1 profiles.{name}.volatility_filter.spike_ratio missing hard_block")
+        tick = p["tick_stability_filter"]
+        for tkey in ("seconds_back", "green_min", "yellow_min"):
+            if tkey not in tick:
+                raise ValueError(f"G1 profiles.{name}.tick_stability_filter missing {tkey}")
+
+    universes = cfg.get("universes", {})
+    if not isinstance(universes, dict) or not universes:
+        raise ValueError("G1 config missing universes dict")
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List
+from pathlib import Path
+
+REQUIRED_KEYS = {"trade_id", "symbol", "entry_time", "exit_time", "side", "pnl_usd", "reason_exit", "session"}
+
+
+def list_feedback_files(directory: str | Path) -> List[Path]:
+    base = Path(directory)
+    if not base.exists():
+        return []
+    return sorted(p for p in base.glob("*.json") if p.is_file())
+
+
+def load_trade_record(path: str | Path) -> Dict[str, Any]:
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    missing = sorted(REQUIRED_KEYS - set(payload))
+    if missing:
+        raise ValueError(f"Feedback record missing keys: {', '.join(missing)}")
+    return payload
+
+
+def load_feedback_history(directory: str | Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for path in list_feedback_files(directory):
+        try:
+            rows.append(load_trade_record(path))
+        except Exception:
+            continue
+    return rows
+
+
+def _parse_dt(value: Any) -> datetime:
+    try:
+        dt = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def aggregate_feedback_by_symbol(directory: str | Path, runtime_feedback_path: str | Path | None = None) -> Dict[str, Dict[str, Any]]:
+    rows = load_feedback_history(directory)
+    runtime_rows = load_runtime_feedback_input(runtime_feedback_path) if runtime_feedback_path else []
+    rows.sort(key=lambda row: _parse_dt(row.get('exit_time')))
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        sym = str(row["symbol"]).upper()
+        item = out.setdefault(sym, {
+            "symbol": sym,
+            "trades": 0,
+            "wins": 0,
+            "losses": 0,
+            "pnl_usd_total": 0.0,
+            "last_exit_time": None,
+            "last_reason_exit": None,
+            "last_session": None,
+            "loss_streak": 0,
+            "worst_recent_pnl_usd": 0.0,
+        })
+        pnl = float(row.get("pnl_usd", 0.0) or 0.0)
+        item["trades"] += 1
+        item["pnl_usd_total"] += pnl
+        item["last_exit_time"] = row.get("exit_time")
+        item["last_reason_exit"] = row.get("reason_exit")
+        item["last_session"] = row.get("session")
+        item["worst_recent_pnl_usd"] = min(float(item.get("worst_recent_pnl_usd", 0.0) or 0.0), pnl)
+        if pnl >= 0:
+            item["wins"] += 1
+            item["loss_streak"] = 0
+        else:
+            item["losses"] += 1
+            item["loss_streak"] = int(item.get("loss_streak", 0)) + 1
+
+    for row in runtime_rows:
+        sym = str(row.get('symbol') or '').upper()
+        if not sym:
+            continue
+        item = out.setdefault(sym, {
+            'symbol': sym, 'trades': 0, 'wins': 0, 'losses': 0, 'pnl_usd_total': 0.0, 'last_exit_time': None, 'last_reason_exit': None, 'last_session': row.get('session'), 'loss_streak': 0, 'worst_recent_pnl_usd': 0.0,
+        })
+        item['feedback_action'] = row.get('feedback_action')
+        item['feedback_warning'] = row.get('warning')
+        item['feedback_session'] = row.get('session')
+        item['sl_hits'] = int(row.get('sl_hits') or 0)
+        item['runtime_closed_trades'] = int(row.get('closed_trades') or 0)
+        item['runtime_net_pnl'] = float(row.get('net_pnl') or 0.0)
+        if row.get('feedback_action') == 'cooldown_candidate':
+            item['feedback_bias'] = 'cooldown'
+            item['loss_streak'] = max(int(item.get('loss_streak',0)), 4)
+        elif row.get('feedback_action') == 'temporary_penalty':
+            item['feedback_bias'] = 'penalize'
+            item['loss_streak'] = max(int(item.get('loss_streak',0)), 2)
+        elif row.get('feedback_action') == 'reinforce':
+            item['feedback_bias'] = 'favorable'
+    for item in out.values():
+        t = max(1, int(item["trades"]))
+        item["win_rate"] = round(float(item["wins"]) / t, 4)
+        item["avg_pnl_usd"] = round(float(item["pnl_usd_total"]) / t, 4)
+        existing_bias = str(item.get("feedback_bias") or "")
+        if existing_bias not in {"cooldown", "penalize", "favorable"}:
+            item["feedback_bias"] = "neutral"
+            if int(item["trades"]) >= 3 and int(item["loss_streak"]) >= 2:
+                item["feedback_bias"] = "penalize"
+            elif int(item["trades"]) >= 3 and float(item["win_rate"]) >= 0.6 and float(item["pnl_usd_total"]) > 0:
+                item["feedback_bias"] = "favorable"
+    return out
+
+
+
+def load_runtime_feedback_input(path: str | Path) -> List[Dict[str, Any]]:
+    p = Path(path)
+    if not p.exists():
+        return []
+    try:
+        payload = json.loads(p.read_text(encoding='utf-8'))
+    except Exception:
+        return []
+    rows = []
+    for item in payload.get('symbol_feedback', []) if isinstance(payload, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        rows.append({
+            'symbol': str(item.get('symbol') or '').upper(),
+            'feedback_action': str(item.get('feedback_action') or 'neutral'),
+            'session': item.get('session'),
+            'warning': item.get('warning'),
+            'closed_trades': int(item.get('closed_trades') or 0),
+            'sl_hits': int(item.get('sl_hits') or 0),
+            'net_pnl': float(item.get('net_pnl') or 0.0),
+        })
+    return rows
+
